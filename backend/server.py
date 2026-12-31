@@ -3,13 +3,17 @@ import socketserver
 import json
 import urllib.request
 import os
+from pathlib import Path
 
 PORT = int(os.environ.get('PORT', 5005))
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-# Using Env Variable for security! Add NVIDIA_API_KEY to your Railway/Render Environment settings
-API_KEY = os.environ.get('NVIDIA_API_KEY', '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')
+FRONTEND_DIR = (Path(__file__).resolve().parent.parent / "frontend").resolve()
+
 
 class ProxyHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(FRONTEND_DIR), **kwargs)
+
     def end_headers(self):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
@@ -22,21 +26,35 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if self.path == '/api/analyze':
-            content_length = int(self.headers['Content-Length'])
+            api_key = os.environ.get('NVIDIA_API_KEY', '').strip()
+            if not api_key:
+                self.send_response(503)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "NVIDIA_API_KEY is not configured."}).encode())
+                return
+
+            content_length = int(self.headers.get('Content-Length', 0))
+            if content_length <= 0 or content_length > 2 * 1024 * 1024:
+                self.send_response(400)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "Invalid request body size."}).encode())
+                return
+
             post_data = self.rfile.read(content_length)
-            
+
             try:
-                # Forward to NVIDIA with a strict timeout
                 req = urllib.request.Request(
                     NVIDIA_URL,
                     data=post_data,
                     headers={
-                        "Authorization": f"Bearer {API_KEY}",
+                        "Authorization": f"Bearer {api_key}",
                         "Content-Type": "application/json"
                     },
                     method="POST"
                 )
-                
+
                 with urllib.request.urlopen(req, timeout=45) as response:
                     res_data = response.read()
                     self.send_response(200)
@@ -45,27 +63,24 @@ class ProxyHandler(http.server.SimpleHTTPRequestHandler):
                     self.wfile.write(res_data)
             except Exception as e:
                 self.send_response(500)
+                self.send_header('Content-Type', 'application/json')
                 self.end_headers()
                 self.wfile.write(json.dumps({"error": str(e)}).encode())
         else:
-            # Change directory to frontend to serve static files correctly
-            os.chdir('../frontend')
-            super().do_GET()
-            os.chdir('../backend')
+            self.send_response(404)
+            self.end_headers()
 
     def do_GET(self):
-        # Serve frontend files
-        if self.path == '/':
+        req_path = self.path.split('?', 1)[0]
+        if req_path == '/':
             self.path = '/index.html'
-        
-        # Adjust path to look into the frontend directory
-        original_path = self.path
-        if not self.path.startswith('/api'):
-            filepath = os.path.join('../frontend', self.path.lstrip('/'))
-            if os.path.exists(filepath):
-                self.directory = '../frontend'
+            return super().do_GET()
+
+        if not req_path.startswith('/api'):
+            candidate = (FRONTEND_DIR / req_path.lstrip('/')).resolve()
+            if candidate.is_relative_to(FRONTEND_DIR) and candidate.is_file():
                 return super().do_GET()
-        
+
         self.send_response(404)
         self.end_headers()
 
